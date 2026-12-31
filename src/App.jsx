@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { apiFetch, clearTokens, downloadOrdonnancePDF, getToken, setTokens } from "./api";
+import { apiFetch, clearTokens, downloadAnalysisFile, downloadOrdonnancePDF, getRefreshToken, getToken, setTokens } from "./api";
 import "./index.css";
 
 export default function App() {
@@ -8,9 +8,11 @@ export default function App() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
   const [totpRequired, setTotpRequired] = useState(false);
   const [totpSetup, setTotpSetup] = useState(null);
   const [verifyCode, setVerifyCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState([]);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
 
@@ -19,6 +21,7 @@ export default function App() {
   const [rdvs, setRdvs] = useState([]);
   const [consultations, setConsultations] = useState([]);
   const [analyses, setAnalyses] = useState([]);
+  const [selectedAnalysis, setSelectedAnalysis] = useState(null);
   const [accessLogs, setAccessLogs] = useState([]);
 
   const [rdvForm, setRdvForm] = useState({ patient: "", medecin: "", site: "nouakchott", date_heure: "", motif: "" });
@@ -29,28 +32,68 @@ export default function App() {
     if (getToken()) loadProfileAndData();
   }, []);
 
+  useEffect(() => {
+    if (!user) return;
+    if (tab === "consultations" && user.role !== "secretaire") loadConsultations();
+    if (tab === "analyses" && user.role !== "secretaire") loadAnalyses();
+    if (tab !== "analyses") setSelectedAnalysis(null);
+  }, [tab, user]);
+
   async function loadProfileAndData() {
     try {
       const me = await apiFetch("/auth/me/");
       setUser(me);
-      const [pList, mList, rList, cList, aList] = await Promise.all([
+      const [pList, mList, rList] = await Promise.all([
         apiFetch("/patients/"),
         apiFetch("/medecins/"),
         apiFetch("/rendez-vous/"),
-        apiFetch("/consultations/"),
-        apiFetch("/analyses/"),
       ]);
       setPatients(pList);
       setMedecins(mList);
       setRdvs(rList);
-      setConsultations(cList);
-      setAnalyses(aList);
       if (me.role === "admin") {
         setAccessLogs(await apiFetch("/access-logs/"));
       }
     } catch {
       clearTokens();
+      clearTotpState();
       setUser(null);
+    }
+  }
+
+  function clearTotpState() {
+    setTotpSetup(null);
+    setVerifyCode("");
+    setRecoveryCodes([]);
+    setRecoveryCode("");
+    setTotpCode("");
+    setTotpRequired(false);
+  }
+
+  async function loadConsultations() {
+    setError("");
+    try {
+      setConsultations(await apiFetch("/consultations/"));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function loadAnalyses() {
+    setError("");
+    try {
+      setAnalyses(await apiFetch("/analyses/"));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleConsultAnalysis(analysisId) {
+    setError("");
+    try {
+      setSelectedAnalysis(await apiFetch(`/analyses/${analysisId}/`));
+    } catch (err) {
+      setError(err.message);
     }
   }
 
@@ -60,11 +103,19 @@ export default function App() {
     try {
       const res = await apiFetch("/auth/login/", {
         method: "POST",
-        body: JSON.stringify({ username, password, totp_code: totpCode }),
+        body: JSON.stringify({ username, password, totp_code: totpCode, recovery_code: recoveryCode }),
       });
+      clearTotpState();
+      setTab("overview");
+      setConsultations([]);
+      setAnalyses([]);
+      setSelectedAnalysis(null);
       setTokens(res.access, res.refresh);
-      setTotpRequired(false);
-      setTotpCode("");
+      if (res.totp_setup_required) {
+        setUser(res.user);
+        setInfo("Activation TOTP requise avant toute consultation des dossiers médicaux.");
+        return;
+      }
       await loadProfileAndData();
     } catch (err) {
       if (err.data?.totp_required) setTotpRequired(true);
@@ -86,9 +137,9 @@ export default function App() {
     e.preventDefault();
     setError("");
     try {
-      await apiFetch("/auth/totp/verify/", { method: "POST", body: JSON.stringify({ code: verifyCode }) });
+      const data = await apiFetch("/auth/totp/verify/", { method: "POST", body: JSON.stringify({ code: verifyCode }) });
       setInfo("Authentification à deux facteurs (TOTP) activée.");
-      setTotpSetup(null);
+      setRecoveryCodes(data.recovery_codes || []);
       setVerifyCode("");
       await loadProfileAndData();
     } catch (err) {
@@ -118,7 +169,7 @@ export default function App() {
       await apiFetch("/consultations/", { method: "POST", body: JSON.stringify(consultForm) });
       setInfo("Consultation enregistrée.");
       setConsultForm({ patient: "", diagnostic: "", ordonnance_texte: "" });
-      await loadProfileAndData();
+      await loadConsultations();
     } catch (err) {
       setError(err.message);
     }
@@ -136,17 +187,32 @@ export default function App() {
       await apiFetch("/analyses/", { method: "POST", body: fd });
       setInfo("Résultat d'analyse déposé.");
       setAnalyseForm({ patient: "", titre: "", resultat: "", fichier: null });
-      await loadProfileAndData();
+      await loadAnalyses();
     } catch (err) {
       setError(err.message);
     }
   }
 
-  function logout() {
-    clearTokens();
-    setUser(null);
-    setInfo("");
-    setError("");
+  async function logout() {
+    const refreshToken = getRefreshToken();
+    try {
+      if (refreshToken) {
+        await apiFetch("/auth/logout/", {
+          method: "POST",
+          body: JSON.stringify({ refresh: refreshToken }),
+        });
+      }
+    } finally {
+      clearTokens();
+      setUser(null);
+      setTab("overview");
+      setConsultations([]);
+      setAnalyses([]);
+      setSelectedAnalysis(null);
+      clearTotpState();
+      setInfo("");
+      setError("");
+    }
   }
 
   if (!user) {
@@ -184,7 +250,9 @@ export default function App() {
               {totpRequired && (
                 <div>
                   <label>Code TOTP (2FA Médecin)</label>
-                  <input value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="Code à 6 chiffres" required />
+                  <input value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="Code à 6 chiffres" />
+                  <label>Code de récupération (optionnel)</label>
+                  <input value={recoveryCode} onChange={(e) => setRecoveryCode(e.target.value)} placeholder="SL-XXXXXXXXXX" />
                 </div>
               )}
               <button type="submit" className="btn">Se connecter</button>
@@ -241,7 +309,7 @@ export default function App() {
           {error && <div className="alert error">{error}</div>}
           {info && <div className="alert info">{info}</div>}
 
-          {totpSetup && (
+          {totpSetup && user.role === "medecin" && !user.totp_enabled && (
             <div className="card">
               <h3>Activation de l&apos;authentification à deux facteurs (TOTP)</h3>
               <p>Scannez ce QR code avec votre application d&apos;authentification :</p>
@@ -250,6 +318,14 @@ export default function App() {
                 <input value={verifyCode} onChange={(e) => setVerifyCode(e.target.value)} placeholder="Code à 6 chiffres" required />
                 <button type="submit" className="btn">Valider et activer</button>
               </form>
+            </div>
+          )}
+          {user.role === "medecin" && recoveryCodes.length > 0 && (
+            <div className="card">
+              <h4>Codes de récupération — conservez-les en sécurité</h4>
+              <ul>
+                {recoveryCodes.map((code) => <li key={code}><code>{code}</code></li>)}
+              </ul>
             </div>
           )}
 
@@ -418,7 +494,7 @@ export default function App() {
                 <div className="table-wrap">
                   <table>
                     <thead>
-                      <tr><th>Titre</th><th>Patient</th><th>Résultat</th><th>Date</th></tr>
+                      <tr><th>Titre</th><th>Patient</th><th>Résultat</th><th>Date</th><th>Actions</th></tr>
                     </thead>
                     <tbody>
                       {analyses.map((a) => (
@@ -427,12 +503,35 @@ export default function App() {
                           <td>{a.patient_nom}</td>
                           <td>{a.resultat}</td>
                           <td>{new Date(a.cree_le).toLocaleDateString()}</td>
+                          <td>
+                            <button onClick={() => handleConsultAnalysis(a.id)} className="btn btn-secondary">
+                              Consulter
+                            </button>
+                            {a.fichier && (
+                              <button onClick={() => downloadAnalysisFile(a.id).catch((err) => setError(err.message))} className="btn btn-secondary">
+                                Télécharger fichier
+                              </button>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
               </div>
+              {selectedAnalysis && (
+                <div className="card">
+                  <h3>Analyse consultée — {selectedAnalysis.titre}</h3>
+                  <p><strong>Patient :</strong> {selectedAnalysis.patient_nom}</p>
+                  <p><strong>Date :</strong> {new Date(selectedAnalysis.cree_le).toLocaleString()}</p>
+                  <p><strong>Résultat :</strong> {selectedAnalysis.resultat}</p>
+                  {selectedAnalysis.fichier && (
+                    <button onClick={() => downloadAnalysisFile(selectedAnalysis.id).catch((err) => setError(err.message))} className="btn btn-secondary">
+                      Télécharger fichier
+                    </button>
+                  )}
+                </div>
+              )}
             </>
           )}
 
